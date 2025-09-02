@@ -1,0 +1,423 @@
+// Modified Master Code with Firebase and ThingSpeak Integration, including Flow Rate
+
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <DHT.h>  // Include DHT sensor library
+#include <WiFi.h>
+#include <FirebaseESP32.h>
+#include <ThingSpeak.h>  // Include ThingSpeak Library
+
+// Wi-Fi credentials
+#define WIFI_SSID "DOJC" // Replace with your Wi-Fi SSID
+#define WIFI_PASSWORD "disciplesofjesus" // Replace with your Wi-Fi password
+
+// Firebase credentials
+#define FIREBASE_HOST "https://plsman-default-rtdb.firebaseio.com/" // Replace with your Firebase project URL
+#define FIREBASE_AUTH "3hUdCIMpDDz6MyxknzA590Wh8N2CqcA590Wh8N2CqcAneO0vfv5E" // Replace with your Firebase Authentication token
+
+// ThingSpeak credentials
+#define THINGSPEAK_CHANNEL_ID 2864111  // Replace with your ThingSpeak Channel ID
+#define THINGSPEAK_API_KEY "EWHTB3AB5I08F3WG"   // Replace with your ThingSpeak Write API Key
+
+
+// Temperature
+#define ONE_WIRE_BUS 23  // DS18B20 data pin
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature sensors(&oneWire);
+
+// pH
+#define SensorPin 32  // ESP32 analog input (GPIO34)
+float calibration_value = 21.34;  // Adjust for calibration
+unsigned long int avgValue;  // Store the average value
+int buf[10], temp;
+
+// TDS
+#define TdsSensorPin 35  // GPIO36 (VP) is an ADC pin on ESP32
+float temperatureTDS = 25.0;  // Adjust based on your actual temperature
+float tdsValue = 0;
+const float VREF = 3.3;  // ESP32 ADC reference voltage (3.3V)
+const int ADC_RESOLUTION = 4095;  // 12-bit ADC (0-4095)
+
+// DHT SENSOR
+#define DHTPIN 22     // Use GPIO 12 for DHT sensor
+#define DHTTYPE DHT11 // Define the sensor type
+DHT dht(DHTPIN, DHTTYPE);
+
+// NPK
+#include <HardwareSerial.h>
+#define RE  4   // Control pins for RS485 module
+#define DE  5
+HardwareSerial mod(2);  // Using UART2 (GPIO16 - RX2, GPIO17 - TX2)
+const byte nitro[] = {0x01, 0x03, 0x00, 0x1E, 0x00, 0x01, 0xE4, 0x0C};
+const byte phos[] = {0x01, 0x03, 0x00, 0x1F, 0x00, 0x01, 0xB5, 0xCC};
+const byte pota[] = {0x01, 0x03, 0x00, 0x20, 0x00, 0x01, 0x85, 0xC0};
+byte values[7];
+
+// FLOW SENSOR - Added here
+#define FLOW_SENSOR_PIN 2
+#define CALIBRATION_FACTOR 4.75
+volatile int pulseCount = 0;
+float flowRate = 0.0, totalVolume = 0.0;
+unsigned long oldTime = 0;
+float flowRateStored = 0.0;
+
+// Firebase setup
+FirebaseData fbdo;
+FirebaseConfig config;
+FirebaseAuth auth;
+
+// ThingSpeak Client
+WiFiClient client;
+
+
+// Function declarations (moved before setup)
+byte nitrogen();
+byte phosphorous();
+byte potassium();
+byte readNPK(const byte *command);
+void checkNutrientLevels(byte N, byte P, byte K);
+void IRAM_ATTR pulseCounter(); //ISR for Flow Sensor
+
+
+void setup() {
+    Serial.begin(115200);  // Debugging (Serial Monitor)
+    Serial1.begin(115200, SERIAL_8N1, 15, 13);  // Initialize Serial1 for communication with the Slave (RX:15, TX:13)
+
+    sensors.begin();
+
+    pinMode(SensorPin, INPUT);
+    dht.begin();
+
+    // NPK
+    mod.begin(9600, SERIAL_8N1, 16, 17);
+    pinMode(RE, OUTPUT);
+    pinMode(DE, OUTPUT);
+    digitalWrite(RE, LOW);
+    digitalWrite(DE, LOW);
+
+    // Wi-Fi setup (from Code 2)
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    while (WiFi.status() != WL_CONNECTED) {
+        delay(1000);
+        Serial.println("Connecting to WiFi...");
+    }
+    Serial.println("Connected to Wi-Fi");
+
+    // Firebase configuration (from Code 2)
+    config.database_url = FIREBASE_HOST;
+    config.signer.tokens.legacy_token = FIREBASE_AUTH;  // Use Firebase Authentication token
+    Firebase.begin(&config, &auth);
+
+    // Initialize ThingSpeak
+    ThingSpeak.begin(client);
+
+    // Flow Sensor - Added here
+    pinMode(FLOW_SENSOR_PIN, INPUT_PULLUP);
+    attachInterrupt(FLOW_SENSOR_PIN, pulseCounter, RISING);
+
+    Serial.println("Firebase and ThingSpeak Setup Complete");
+}
+
+void loop() {
+
+    // NPK
+    byte val1 = nitrogen();
+    delay(250);
+    byte val2 = phosphorous();
+    delay(250);
+    byte val3 = potassium();
+    delay(250);
+
+    Serial.print("Nitrogen: ");
+    Serial.print(val1);
+    Serial.println(" mg/L");
+    Serial.print("Phosphorous: ");
+    Serial.print(val2);
+    Serial.println(" mg/L");
+    Serial.print("Potassium: ");
+    Serial.print(val3);
+    Serial.println(" mg/L");
+    Serial.println("---------------------------------");
+    delay(2000);
+
+    // Send NPK to Firebase
+    Firebase.setInt(fbdo, "/n", val1);
+    Firebase.setInt(fbdo, "/p", val2);
+    Firebase.setInt(fbdo, "/k", val3);
+
+    // Check Nutrient Levels and Control NPK Relay
+    checkNutrientLevels(val1, val2, val3); // Call the function here!
+
+
+    // pH
+    float phValue;  // Declare phValue here, outside the block
+    {
+        for (int i = 0; i < 10; i++) { // Get 10 sample values for smooth reading
+            buf[i] = analogRead(SensorPin);
+            delay(10);
+        }
+
+        // Sorting the values from small to large
+        for (int i = 0; i < 9; i++) {
+            for (int j = i + 1; j < 10; j++) {
+                if (buf[i] > buf[j]) {
+                    temp = buf[i];
+                    buf[i] = buf[j];
+                    buf[j] = temp;
+                }
+            }
+        }
+
+        avgValue = 0;
+        for (int i = 2; i < 8; i++) avgValue += buf[i];  // Average of 6 center values
+
+        float voltage = (float)avgValue * 3.3 / 4095 / 6;  // Convert analog to voltage
+        phValue = -5.70 * voltage + calibration_value;  // Convert voltage to pH
+
+        Serial.print("pH Value: ");
+        Serial.println(phValue, 2);  // Print with 2 decimal places
+
+        Serial.print("Status: ");
+        if (phValue < 4)               Serial.println("Very Acidic");
+        else if (phValue >= 4  && phValue < 5)  Serial.println("Acidic");
+        else if (phValue >= 5  && phValue < 7)  Serial.println("Slightly Acidic");
+        else if (phValue >= 7  && phValue < 8)  Serial.println("Neutral");
+        else if (phValue >= 8  && phValue < 10) Serial.println("Slightly Alkaline");
+        else if (phValue >= 10 && phValue < 11) Serial.println("Alkaline");
+        else if (phValue >= 11)         Serial.println("Very Alkaline");
+
+        Serial.println("---------------------");
+        delay(1000);  // Wait for 1 second before the next reading
+
+        if (phValue < 6) {
+            Serial1.println("PH_ON");  // Send command to Slave
+        }
+        else if (phValue > 6.8) {
+            Serial1.println("PH_ON");  // Send command to Slave
+        }
+        else {
+            Serial1.println("PH_OFF");  // Send command to Slave
+        }
+
+        // Send pH to Firebase
+        Firebase.setFloat(fbdo, "/pH", phValue);
+    }
+
+    // TDS
+    {
+        int rawValue = analogRead(TdsSensorPin);  // Read ADC value
+        float voltage = rawValue * (VREF / ADC_RESOLUTION);  // Convert to voltage
+
+        // Convert voltage to TDS (using a standard calibration factor)
+        float ecValue = (133.42 * voltage * voltage * voltage - 255.86 * voltage * voltage + 857.39 * voltage) * 0.5;
+        float compensationFactor = 1.0 + 0.02 * (temperatureTDS - 25.0);  // Temperature compensation
+        tdsValue = ecValue / compensationFactor;  // Apply temperature compensation
+
+        Serial.print("| TDS: ");
+        Serial.print(tdsValue, 0);
+        Serial.println(" ppm");
+        delay(1000);
+
+        if (tdsValue > 820) {
+            Serial1.println("WATER_ON");  // Send command to Slave
+        }
+        else {
+            Serial1.println("OFF");  // Send command to Slave
+        }
+
+        // Send TDS to Firebase
+        Firebase.setFloat(fbdo, "/tds", tdsValue);
+
+        delay(2000);
+    }
+
+    // Temp
+    float temperature; //Declare temperature outside the block
+    {
+        sensors.requestTemperatures();
+        temperature = sensors.getTempCByIndex(0);
+
+        Serial.print("Temperature: ");
+        Serial.print(temperature);
+        Serial.println("°C");
+
+        if (temperature < 24) {
+            Serial1.println("HEATER_ON");  // Send command to Slave
+        }
+        else if (temperature > 36) {
+            Serial1.println("FAN_ON");  // Send command to Slave
+        }
+        else {
+            Serial1.println("HEATER_OFF");  // Send command to Slave
+            Serial1.println("FAN_OFF");
+        }
+
+        // Send Temperature to Firebase
+        Firebase.setFloat(fbdo, "/t", temperature);
+
+        delay(2000);
+    }
+
+    // DHT
+    float humidity; // Declare humidity outside the block
+    {
+        humidity = dht.readHumidity();
+        float temp = dht.readTemperature();
+        if (isnan(humidity) || isnan(temp)) {
+            Serial.println("Failed to read from DHT sensor!");
+        }
+        else {
+            Serial.print("Humidity: ");
+            Serial.print(humidity);
+            Serial.print(" %\t");
+            Serial.print("Temperature: ");
+            Serial.print(temp);
+            Serial.println(" *C");
+
+            if (humidity < 50) {
+                Serial1.println("SPRINKLER_ON");  // Send command to Slave
+            }
+            else {
+                Serial1.println("SPRINKLER_OFF");  // Send command to Slave
+            }
+
+            // Send Humidity and DHT Temperature to Firebase
+            Firebase.setFloat(fbdo, "/h", humidity);
+        }
+
+        delay(2000);
+    }
+
+     // Flow Sensor Logic - ADDED HERE
+    unsigned long currentTime = millis();
+    unsigned long elapsedTime = currentTime - oldTime;
+    if (elapsedTime > 1000) { // Update flow rate every 1 second
+      detachInterrupt(FLOW_SENSOR_PIN);
+      flowRate = (pulseCount / (float)elapsedTime) * 1000.0 / CALIBRATION_FACTOR;
+      pulseCount = 0;
+      oldTime = currentTime;
+      attachInterrupt(FLOW_SENSOR_PIN, pulseCounter, RISING);
+
+      flowRateStored = flowRate;
+
+      Serial.print("Flow Rate: ");
+      Serial.print(flowRateStored, 2);
+      Serial.println(" L/min");
+
+      // Send Flow Rate to Firebase
+      Firebase.setFloat(fbdo, "/fr", flowRateStored);
+    }
+
+
+    // ThingSpeak Updates - ADDED HERE
+    ThingSpeak.setField(1, flowRateStored);   // Flow Rate
+    ThingSpeak.setField(2, phValue);        // pH
+    ThingSpeak.setField(3, tdsValue);         // TDS
+    ThingSpeak.setField(4, temperature);    // Temperature
+    ThingSpeak.setField(5, humidity);       // Humidity
+    ThingSpeak.setField(6, val1);            // Nitrogen
+    ThingSpeak.setField(7, val3);            // Potassium
+    ThingSpeak.setField(8, val2);            // Phosphorus
+
+    int ts_status = ThingSpeak.writeFields(THINGSPEAK_CHANNEL_ID, THINGSPEAK_API_KEY);
+    if (ts_status == 200) {
+      Serial.println("ThingSpeak update successful");
+    } else {
+      Serial.println("ThingSpeak update failed: " + String(ts_status));
+    }
+    delay(16000); // Delay for 16 seconds before the next reading  (ThingSpeak requires at least 15 seconds)
+
+}
+
+// Function to check nutrient levels and control the NPK relay
+void checkNutrientLevels(byte N, byte P, byte K) {
+    // Define the acceptable ranges
+    int N_range_min = 100;
+    int N_range_max = 200;
+    int P_range_min = 30;
+    int P_range_max = 50;
+    int K_range_min = 150;
+    int K_range_max = 200;
+
+    bool need_npk = false;  // Flag to track if NPK needs adjustment
+
+    // Check if any of the nutrients are outside the acceptable range
+    if (N < N_range_min || N > N_range_max) {
+        Serial.print("Nitrogen (N) level is ");
+        if (N < N_range_min) {
+            Serial.println("too low.");
+        } else {
+            Serial.println("too high.");
+        }
+        need_npk = true; // Set the flag to true
+    }
+
+    if (P < P_range_min || P > P_range_max) {
+        Serial.print("Phosphorus (P) level is ");
+        if (P < P_range_min) {
+            Serial.println("too low.");
+        } else {
+            Serial.println("too high.");
+        }
+        need_npk = true; // Set the flag to true
+    }
+
+    if (K < K_range_min || K > K_range_max) {
+        Serial.print("Potassium (K) level is ");
+        if (K < K_range_min) {
+            Serial.println("too low.");
+        } else {
+            Serial.println("too high.");
+        }
+        need_npk = true; // Set the flag to true
+    }
+
+    // Control the NPK relay based on the 'need_npk' flag
+    if (need_npk) {
+        Serial1.println("NPK_ON");  // Send command to turn NPK relay ON
+        Serial.println("Sending NPK_ON command to slave");
+    } else {
+        Serial1.println("NPK_OFF");   // Send command to turn NPK relay OFF
+        Serial.println("Sending OFF command to slave (NPK levels OK)");
+    }
+}
+
+// NPK Functions
+byte nitrogen() {
+    return readNPK(nitro);
+}
+
+byte phosphorous() {
+    return readNPK(phos);
+}
+
+byte potassium() {
+    return readNPK(pota);
+}
+
+byte readNPK(const byte *command) {
+    digitalWrite(DE, HIGH);
+    digitalWrite(RE, HIGH);
+    delay(10);
+    mod.write(command, 8);
+    delay(10);
+    digitalWrite(DE, LOW);
+    digitalWrite(RE, LOW);
+    delay(10);
+
+    if (mod.available() >= 7) {
+        for (byte i = 0; i < 7; i++) {
+            values[i] = mod.read();
+        }
+        return values[4]; // Return the nutrient value (nitrogen, phosphorus, or potassium)
+    }
+    else {
+        Serial.println("No response or incomplete data");
+        return 0;  // Return 0 if no valid response was received
+    }
+}
+
+// Flow Sensor Interrupt Routine
+void IRAM_ATTR pulseCounter() {
+  pulseCount++;
+}

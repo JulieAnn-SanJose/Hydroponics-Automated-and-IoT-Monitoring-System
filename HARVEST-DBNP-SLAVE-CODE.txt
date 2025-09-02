@@ -1,0 +1,197 @@
+#include <WiFi.h>
+#include <FirebaseESP32.h>
+
+// Wi-Fi credentials
+#define WIFI_SSID "DOJC"
+#define WIFI_PASSWORD "disciplesofjesus"
+
+// Firebase credentials
+#define FIREBASE_HOST "https://plsman-default-rtdb.firebaseio.com/"
+#define FIREBASE_AUTH "3hUdCIMpDDz6MyxknzA590Wh8N2CqcAneO0vfv5E"
+
+// Relay pin definitions
+#define RELAY_HEATER     33
+#define RELAY_FAN        32
+#define RELAY_SPRINKLER  14
+#define RELAY_WATER      27
+#define RELAY_NPK        26
+#define RELAY_PH         25
+
+#define ACTIVE_STATE     LOW
+#define INACTIVE_STATE   HIGH
+
+// Firebase setup
+FirebaseData fbdo;
+FirebaseConfig config;
+FirebaseAuth auth;
+
+// Relay timing variables
+unsigned long relayStartTime_PH = 0;
+unsigned long relayStartTime_WATER = 0;
+unsigned long relayStartTime_NPK = 0;
+unsigned long relayStartTime_SPRINKLER = 0;
+unsigned long relayStartTime_HEATER = 0;
+unsigned long relayStartTime_FAN = 0;
+
+const unsigned long relayMinOnDuration = 5000; // 10 seconds
+
+bool heaterState = false;
+bool fanState = false;
+bool sprinklerState = false;
+bool waterState = false;
+bool npkState = false;
+bool phState = false;
+
+unsigned long lastFirebaseCheck = 0;
+const unsigned long firebaseCheckInterval = 3000; // 3 seconds
+
+void setup() {
+    Serial.begin(115200);
+    Serial1.begin(115200, SERIAL_8N1, 15, 13);  // Serial1 for Master (RX:15, TX:13)
+
+    // Set relay pins as output
+    pinMode(RELAY_HEATER, OUTPUT);
+    pinMode(RELAY_FAN, OUTPUT);
+    pinMode(RELAY_SPRINKLER, OUTPUT);
+    pinMode(RELAY_WATER, OUTPUT);
+    pinMode(RELAY_NPK, OUTPUT);
+    pinMode(RELAY_PH, OUTPUT);
+
+    // Set all relays to OFF initially
+    digitalWrite(RELAY_HEATER, INACTIVE_STATE);
+    digitalWrite(RELAY_FAN, INACTIVE_STATE);
+    digitalWrite(RELAY_SPRINKLER, INACTIVE_STATE);
+    digitalWrite(RELAY_WATER, INACTIVE_STATE);
+    digitalWrite(RELAY_NPK, INACTIVE_STATE);
+    digitalWrite(RELAY_PH, INACTIVE_STATE);
+
+    // Connect to Wi-Fi
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    while (WiFi.status() != WL_CONNECTED) {
+        delay(1000);
+        Serial.println("Connecting to WiFi...");
+    }
+    Serial.println("Connected to Wi-Fi");
+
+    // Firebase configuration
+    config.database_url = FIREBASE_HOST;
+    config.signer.tokens.legacy_token = FIREBASE_AUTH;
+    Firebase.begin(&config, &auth);
+
+    Serial.println("Firebase Setup Complete");
+}
+
+void loop() {
+    // Check for Serial1 commands from the master
+    if (Serial1.available()) {
+        String command = Serial1.readStringUntil('\n');
+        command.trim();  // Clean whitespace
+
+        if (command == "PH_ON") {
+            digitalWrite(RELAY_PH, ACTIVE_STATE);
+            phState = true;
+            Serial.println("PH relay turned ON from Master");
+            writeRelayStateToFirebase("/rph", "ON");
+        } else if (command == "HEATER_ON") {
+            digitalWrite(RELAY_HEATER, ACTIVE_STATE);
+            heaterState = true;
+            Serial.println("Heater relay turned ON from Master");
+            writeRelayStateToFirebase("/rh", "ON");
+        } else if (command == "FAN_ON") {
+            digitalWrite(RELAY_FAN, ACTIVE_STATE);
+            fanState = true;
+            Serial.println("Fan relay turned ON from Master");
+            writeRelayStateToFirebase("/rf", "ON");
+        } else if (command == "SPRINKLER_ON") {
+            digitalWrite(RELAY_SPRINKLER, ACTIVE_STATE);
+            sprinklerState = true;
+            Serial.println("Sprinkler relay turned ON from Master");
+            writeRelayStateToFirebase("/rs", "ON");
+        } else if (command == "WATER_ON") {
+            digitalWrite(RELAY_WATER, ACTIVE_STATE);
+            waterState = true;
+            Serial.println("Water relay turned ON from Master");
+            writeRelayStateToFirebase("/rw", "ON");
+        } else if (command == "NPK_ON") {
+            digitalWrite(RELAY_NPK, ACTIVE_STATE);
+            npkState = true;
+            Serial.println("NPK relay turned ON from Master");
+            writeRelayStateToFirebase("/rnpk", "ON");
+        } else if (command == "OFF") {
+            // Turn all relays OFF
+            digitalWrite(RELAY_PH, INACTIVE_STATE);
+            digitalWrite(RELAY_HEATER, INACTIVE_STATE);
+            digitalWrite(RELAY_FAN, INACTIVE_STATE);
+            digitalWrite(RELAY_SPRINKLER, INACTIVE_STATE);
+            digitalWrite(RELAY_WATER, INACTIVE_STATE);
+            digitalWrite(RELAY_NPK, INACTIVE_STATE);
+            phState = fanState = sprinklerState = waterState = npkState = heaterState = false;
+            Serial.println("All relays turned OFF from Master");
+            writeRelayStateToFirebase("/rph", "OFF");
+            writeRelayStateToFirebase("/rh", "OFF");
+            writeRelayStateToFirebase("/rf", "OFF");
+            writeRelayStateToFirebase("/rs", "OFF");
+            writeRelayStateToFirebase("/rw", "OFF");
+            writeRelayStateToFirebase("/rnpk", "OFF");
+        }
+    }
+
+    // Periodic Firebase check
+    if (millis() - lastFirebaseCheck > firebaseCheckInterval) {
+        checkFirebaseRelayStates();
+        lastFirebaseCheck = millis();
+    }
+
+    delay(100);
+}
+
+void checkFirebaseRelayStates() {
+    Serial.println("Checking Firebase values...");
+
+    updateRelay("/rh", RELAY_HEATER, heaterState, "Heater");
+    updateRelay("/rf", RELAY_FAN, fanState, "Fan");
+    updateRelay("/rs", RELAY_SPRINKLER, sprinklerState, "Sprinkler");
+    updateRelay("/rw", RELAY_WATER, waterState, "Water");
+    updateRelay("/rnpk", RELAY_NPK, npkState, "NPK");
+    updateRelay("/rph", RELAY_PH, phState, "PH");
+}
+
+void updateRelay(const String &path, int relayPin, bool &stateVar, const String &label) {
+    if (Firebase.getString(fbdo, path)) {
+        String val = fbdo.stringData();
+        val.replace("\"", "");
+
+        Serial.print("Firebase value at ");
+        Serial.print(path);
+        Serial.print(": ");
+        Serial.println(val);
+
+        if (val == "ON" || val == "true") {
+            digitalWrite(relayPin, ACTIVE_STATE);
+            stateVar = true;
+            Serial.println(label + " relay turned ON");
+        } else {
+            digitalWrite(relayPin, INACTIVE_STATE);
+            stateVar = false;
+            Serial.println(label + " relay turned OFF");
+        }
+    } else {
+        Serial.print("Failed to read from Firebase: ");
+        Serial.println(path);
+    }
+}
+
+// Function to write relay state to Firebase
+void writeRelayStateToFirebase(const String &path, const String &state) {
+    if (Firebase.setString(fbdo, path, state)) {
+        Serial.print("Successfully updated ");
+        Serial.print(path);
+        Serial.print(" to ");
+        Serial.println(state);
+    } else {
+        Serial.print("Failed to update ");
+        Serial.print(path);
+        Serial.print(": ");
+        Serial.println(fbdo.errorReason());
+    }
+}
